@@ -4,6 +4,12 @@ from torch_geometric.data import Batch, Data
 import numpy as np
 from .GraphLayer import GraphLayer
 from torchvision.transforms import functional as F
+from .multi_attention_blocks import Inception_Attention_Block
+from .Conv_Blocks import Inception_Block
+from .attn_layer import (PositionalEmbedding,
+                              AttentionLayer,
+                              complex_dropout,
+                              complex_operator)
 
 class GDN(nn.Module):
     def __init__(
@@ -44,10 +50,44 @@ class GDN(nn.Module):
                 self.output_layer.append(nn.ReLU())
             self.output_layer.append(nn.Linear(d_output_hidden, 1))
 
-        # self.threshold = nn.Parameter(torch.tensor(0.1))
-        # self.beta = 0.9
-        # self.register_buffer('momentum', torch.zeros(batch_size, num_nodes, sequence_len))
-        # self.register_buffer('is_initialized', torch.zeros(batch_size, dtype=torch.bool))
+        ######################################
+        self.slide_win = sequence_len
+
+        # multiscale_ts_attention
+        self.n_heads = 1
+        # w_size 窗口大小
+        self.multiscale_ts_attention = Inception_Attention_Block(w_size=self.slide_win,
+                                                                 in_dim=num_nodes,
+                                                                 d_model=num_nodes,
+                                                                 patch_list=[5, 2, 1],
+                                                                 n_heads=self.n_heads)
+        self.mults_norm_layers = nn.LayerNorm(num_nodes)
+        self.mults_norm_layers = nn.Identity()
+
+        # num_in_fc_networks = 2
+        # conv1d卷积预处理，降噪抗干扰
+        kernel_sizes = [1, 3, 5, 7]
+        self.conv1d = Inception_Block(in_channels=num_nodes,  # self.select_len\num_nodes
+                                      out_channels=num_nodes,
+                                      kernel_list=kernel_sizes,
+                                      groups=num_nodes
+                                      )
+        # self.conv1d_norm_layers = nn.LayerNorm(25)
+        self.conv1d_norm_layers = nn.LayerNorm(sequence_len)
+
+        # fc_transformer
+        w_model = sequence_len // 2 + 1
+        attention_layer = AttentionLayer(w_size=num_nodes, d_model=w_model, n_heads=1, dropout=0.1)
+        self.fc_transformer = nn.ModuleList([EncoderLayer(attn=attention_layer,  ##简单来说就是调用这个attn
+                                                          d_model=w_model,
+                                                          dropout=0.1,
+                                                          activation='gelu'
+                                                          )
+                                             for _ in range(3)])
+        # 对每个样本的每个窗口内的时序特征（沿 win_size 维度）计算均值和方差，然后进行归一化
+        # self.fc_norm_layers = nn.LayerNorm(24)
+        self.fc_norm_layers = nn.LayerNorm(self.slide_win)
+        ########################################################
 
         self.to(device)
         self.to(dtype)
@@ -74,17 +114,27 @@ class GDN(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         batch_size, num_nodes, _ = x.shape
 
-        # for i in range(batch_size):
-        #     if not self.is_initialized[i]:
-        #         self.momentum[i] = x[i].detach()
-        #         self.is_initialized[i] = True
-        #     else:
-        #         self.momentum[i] = self.beta * self.momentum[i] + (1 - self.beta) * x[i].detach()
-        # x = self.momentum
+        xs = x
 
-        # x = x.unsqueeze(1)  # (B, 1, H, W)
-        # x = F.gaussian_blur(x, kernel_size=[3, 3], sigma=[1.0, 1.0])
-        # x = x.squeeze(1)
+        xs = xs.permute(0, 2, 1)
+        xs = self.multiscale_ts_attention(xs)
+        xs = self.mults_norm_layers(xs)
+        xs = xs.permute(0, 2, 1) + x
+
+        xs = self.conv1d(xs)
+        xs = self.conv1d_norm_layers(xs)
+
+        xs = torch.fft.rfft(xs, dim=-1)
+        # xs = self.compression(xs)######压缩
+        xs = self.fc_transformer[0](xs)
+        xs = self.fc_transformer[1](xs)
+        xs = self.fc_transformer[2](xs)
+        # xs = self.fc_transformer[3](xs)
+        # xs = self.fc_transformer[4](xs)
+        xs = torch.fft.irfft(xs, dim=-1)
+        xs = self.fc_norm_layers(xs)
+
+        x = xs
 
         node_embeddings = self.embedding(torch.arange(num_nodes).to(self.device))  # [num_nodes, d_hidden]
         edges = self.__get_edges(node_embeddings, node_embeddings)  # [2, num_nodes * k]
